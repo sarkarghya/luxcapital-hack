@@ -1,0 +1,13 @@
+name = "ef-soma-pointsy-hedra-proxy"
+main = "./src/index.ts"
+compatibility_date = "2024-04-01"
+
+[vars]
+# Development CORS origin - update for production
+CORS_ORIGIN = "http://localhost:5173"
+
+# Secrets should be set via `wrangler secret put` command:
+# wrangler secret put HEDRA_API_KEY
+# wrangler secret put ELEVENLABS_API_KEY
+
+
