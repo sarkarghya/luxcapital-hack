@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useQuery, useMutation } from "convex/react"
+import { api } from "../../convex/_generated/api"
+import type { Id } from "../../convex/_generated/dataModel"
 
 type QuestionGeneratorProps = {
   imageDataUrl: string | null
   sessionId: string | null
 }
 
-const FAST_VISION_MODEL = 'gpt-4o-mini'
+const DEEPSEEK_MODEL = 'deepseek-chat'
 const PROMPT_TEXT =
-  "Create three open-ended questions based on the store and products shown in this receipt. Focus on asking about information that isn't readily available online or already provided in the receipt itself. Make sure each of the three questions ends with a question mark (?)"
+  "Create three open-ended questions based on the store and products shown in this receipt. Focus on asking about information that isn't readily available online or already provided in the receipt itself. These questions are to a customer and they are being asked about the business on the reciept. Make sure each of the three questions ends with a question mark (?)"
 
 export default function QuestionGenerator({ imageDataUrl, sessionId }: QuestionGeneratorProps) {
   const [loading, setLoading] = useState(false)
@@ -16,14 +19,24 @@ export default function QuestionGenerator({ imageDataUrl, sessionId }: QuestionG
   const [currentIndex, setCurrentIndex] = useState(0)
   const [answers, setAnswers] = useState<string[]>([])
   const [showSummary, setShowSummary] = useState(false)
-  const [storeName, setStoreName] = useState<string>('')
+  const [existingQuestionId, setExistingQuestionId] = useState<Id<"questions"> | null>(null)
+  const [hasGenerated, setHasGenerated] = useState(false)
 
-  // Hedra ad generation state
-  const [adStatus, setAdStatus] = useState<'idle' | 'generating' | 'ready' | 'error'>('idle')
-  const [adError, setAdError] = useState<string | null>(null)
-  const [adVideoUrl, setAdVideoUrl] = useState<string | null>(null)
+  // Convex hooks
+  const storeId = "berkeley-bowl-west"
+  const existingQuestions = useQuery(api.questions.getQuestions, { storeId })
+  const addAnswer = useMutation(api.questions.addAnswer)
 
-  const apiKey = useMemo(() => import.meta.env.VITE_OPENAI_API_KEY as string | undefined, [])
+  // Debug existing questions
+  useEffect(() => {
+    console.log('Existing questions query result:', {
+      length: existingQuestions?.length,
+      isUndefined: existingQuestions === undefined,
+      questions: existingQuestions
+    })
+  }, [existingQuestions])
+
+  const deepseekApiKey = useMemo(() => import.meta.env.VITE_DEEPSEEK_API_KEY as string | undefined, [])
   const elevenApiKey = useMemo(
     () => import.meta.env.VITE_ELEVENLABS_API_KEY as string | undefined,
     [],
@@ -55,7 +68,14 @@ export default function QuestionGenerator({ imageDataUrl, sessionId }: QuestionG
 
   const extractQuestions = useCallback((text: string): string[] => {
     const matches = text.match(/[^?]+\?/g) || []
-    const cleaned = matches.map((m) => m.trim()).filter((m) => m.length > 0)
+    const cleaned = matches.map((m) => {
+      const trimmed = m.trim()
+      // If there's a period in the match, only use the text after the last period
+      const periodIndex = trimmed.lastIndexOf('.')
+      const afterPeriod = periodIndex !== -1 ? trimmed.substring(periodIndex + 1).trim() : trimmed
+      // Remove quotes, forward slashes, and backslashes
+      return afterPeriod.replace(/["/\\*]/g, '')
+    }).filter((m) => m.length > 0)
     return cleaned.slice(0, 3)
   }, [])
 
@@ -65,73 +85,137 @@ export default function QuestionGenerator({ imageDataUrl, sessionId }: QuestionG
       setError('Missing session. Please retake or upload an image to start a new session.')
       return
     }
-    if (!apiKey) {
-      setError('Missing OpenAI API key. Define VITE_OPENAI_API_KEY in your environment.')
+    if (!deepseekApiKey) {
+      setError('Missing DeepSeek API key. Define VITE_DEEPSEEK_API_KEY in your environment.')
       return
     }
     setError(null)
     setLoading(true)
     setQuestions([])
     setShowSummary(false)
+    setExistingQuestionId(null)
     // Reset last spoken index for a new question set
     lastSpokenIndexRef.current = null
+
     try {
-      const response = await fetch('https://api.openai.com/v1/chat/completions', {
+      // Step 1: Call OCR endpoint to extract text from image
+      const ocrResponse = await fetch('https://sarkarghya--doc-ocr-jobs-ocr-endpoint-dev.modal.run', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKey}`,
         },
         body: JSON.stringify({
-          model: FAST_VISION_MODEL,
+          image: imageDataUrl.startsWith('data:') ? imageDataUrl.split(',')[1] : imageDataUrl
+        }),
+      })
+
+      if (!ocrResponse.ok) {
+        const errText = await ocrResponse.text()
+        throw new Error(`OCR failed: ${errText || `Status ${ocrResponse.status}`}`)
+      }
+
+      const ocrData = await ocrResponse.json()
+      // eslint-disable-next-line no-console
+      console.log('OCR Response:', ocrData)
+
+      const extractedText = ocrData.text || ocrData.extracted_text || ocrData.result || ''
+
+      if (!extractedText.trim()) {
+        throw new Error(`No text could be extracted from the receipt image. OCR response: ${JSON.stringify(ocrData)}`)
+      }
+
+      // Step 2: Call DeepSeek with the extracted text
+      const deepseekResponse = await fetch('https://api.deepseek.com/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${deepseekApiKey}`,
+        },
+        body: JSON.stringify({
+          model: DEEPSEEK_MODEL,
           max_tokens: 120,
           temperature: 0.2,
           messages: [
             {
               role: 'user',
-              content: [
-                { type: 'text', text: PROMPT_TEXT },
-                { type: 'image_url', image_url: { url: imageDataUrl } },
-              ],
+              content: `${PROMPT_TEXT}\n\nReceipt text:\n${extractedText}`,
             },
           ],
         }),
       })
 
-      if (!response.ok) {
-        const errText = await response.text()
-        throw new Error(errText || `Request failed with status ${response.status}`)
+      if (!deepseekResponse.ok) {
+        const errText = await deepseekResponse.text()
+        throw new Error(`DeepSeek API failed: ${errText || `Status ${deepseekResponse.status}`}`)
       }
+
       const data: {
         choices: Array<{
           message: { content: string }
         }>
-      } = await response.json()
+      } = await deepseekResponse.json()
       const content = data.choices?.[0]?.message?.content || ''
-      const qs = extractQuestions(content)
-      setQuestions(qs)
-      setAnswers(new Array(qs.length).fill(''))
-      setCurrentIndex(0)
-      if (qs.length > 0) {
+      const generatedQuestions = extractQuestions(content)
+
+      // Add an existing question from the database if available
+      let finalQuestions = [...generatedQuestions]
+      let selectedExistingQuestionId: Id<"questions"> | null = null
+
+      console.log('handleGenerate - existingQuestions:', {
+        length: existingQuestions?.length,
+        questions: existingQuestions
+      })
+
+      if (existingQuestions && Array.isArray(existingQuestions) && existingQuestions.length > 0) {
+        // Pick a random existing question
+        const randomIndex = Math.floor(Math.random() * existingQuestions.length)
+        const existingQuestion = existingQuestions[randomIndex]
+        finalQuestions.push(existingQuestion.text)
+        selectedExistingQuestionId = existingQuestion._id
         // eslint-disable-next-line no-console
-        console.log('Generated Questions:', qs)
+        console.log('✅ Added existing question:', existingQuestion.text, 'ID:', existingQuestion._id)
+      } else {
+        console.log('❌ No existing questions available:', existingQuestions)
       }
-      // (no backend write; Convex removed)
+
+      setQuestions(finalQuestions)
+      setExistingQuestionId(selectedExistingQuestionId)
+      setAnswers(new Array(finalQuestions.length).fill(''))
+      setCurrentIndex(0)
+      if (finalQuestions.length > 0) {
+        // eslint-disable-next-line no-console
+        console.log('Generated Questions:', generatedQuestions)
+        // eslint-disable-next-line no-console
+        console.log('Total Questions (including existing):', finalQuestions)
+      }
     } catch (e) {
       const message = e instanceof Error ? e.message : 'Unknown error'
       setError(message)
     } finally {
       setLoading(false)
     }
-  }, [apiKey, extractQuestions, imageDataUrl, sessionId])
+  }, [deepseekApiKey, extractQuestions, imageDataUrl, sessionId, existingQuestions])
 
-  // Auto-generate as soon as an image is available
+  // Reset generation flag when image changes
   useEffect(() => {
-    if (imageDataUrl) {
+    setHasGenerated(false)
+  }, [imageDataUrl])
+
+  // Auto-generate as soon as an image is available and existing questions are loaded
+  useEffect(() => {
+    console.log('Generation effect triggered:', {
+      imageDataUrl: !!imageDataUrl,
+      existingQuestions: existingQuestions,
+      existingQuestionsUndefined: existingQuestions === undefined,
+      hasGenerated
+    })
+
+    if (imageDataUrl && existingQuestions !== undefined && !hasGenerated) {
+      console.log('Starting generation...')
+      setHasGenerated(true)
       void handleGenerate()
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [imageDataUrl])
+  }, [imageDataUrl, existingQuestions, hasGenerated, handleGenerate])
 
   const handleAnswerChange = useCallback((value: string) => {
     setAnswers((prev) => {
@@ -141,29 +225,53 @@ export default function QuestionGenerator({ imageDataUrl, sessionId }: QuestionG
     })
   }, [currentIndex])
 
-  const handleNext = useCallback(() => {
+  const handleNext = useCallback(async () => {
     // Stop recording for the current question and persist transcript
+    let currentAnswer = answers[currentIndex]
     try {
       if (isRecording) {
         mediaRecorderRef.current?.stop()
       }
       if (liveTranscript.trim().length > 0) {
+        currentAnswer = liveTranscript.trim()
         setAnswers((prev) => {
           const next = [...prev]
-          next[currentIndex] = liveTranscript.trim()
+          next[currentIndex] = currentAnswer
           return next
         })
       }
-    } catch {}
+    } catch { }
     setIsRecording(false)
     setLiveTranscript("")
 
-    if (currentIndex >= questions.length - 1) {
+    // If this is the last question and it's an existing question from the database, save the answer
+    const isLastQuestion = currentIndex >= questions.length - 1
+    const isExistingQuestion = existingQuestionId && currentIndex === questions.length - 1
+
+    // eslint-disable-next-line no-console
+    console.log('handleNext:', { currentIndex, questionsLength: questions.length, isLastQuestion, isExistingQuestion, existingQuestionId, currentAnswer })
+
+    if (isExistingQuestion && currentAnswer && currentAnswer.trim()) {
+      try {
+        await addAnswer({
+          questionId: existingQuestionId,
+          text: currentAnswer.trim(),
+          authorName: "berkeley bowl customer",
+        })
+        // eslint-disable-next-line no-console
+        console.log('Saved answer to existing question:', currentAnswer.trim())
+      } catch (err) {
+        // eslint-disable-next-line no-console
+        console.warn('Failed to save answer to existing question:', err)
+      }
+    }
+
+    if (isLastQuestion) {
       setShowSummary(true)
       return
     }
     setCurrentIndex((idx) => Math.min(idx + 1, Math.max(0, questions.length - 1)))
-  }, [currentIndex, questions.length])
+  }, [currentIndex, questions.length, answers, isRecording, liveTranscript, existingQuestionId, addAnswer])
 
   const startRecording = useCallback(async () => {
     try {
@@ -212,7 +320,7 @@ export default function QuestionGenerator({ imageDataUrl, sessionId }: QuestionG
         setIsRecording(true)
         // Stop after 10 seconds total
         recordingStopTimeoutRef.current = window.setTimeout(() => {
-          try { mr.stop() } catch {}
+          try { mr.stop() } catch { }
         }, 10000)
       }
 
@@ -220,7 +328,7 @@ export default function QuestionGenerator({ imageDataUrl, sessionId }: QuestionG
         setIsRecording(false)
         try {
           mediaStreamRef.current?.getTracks().forEach((t) => t.stop())
-        } catch {}
+        } catch { }
 
         const finalBlob = new Blob(recordedChunksRef.current, { type: mimeType || 'application/octet-stream' })
         recordedChunksRef.current = []
@@ -291,7 +399,7 @@ export default function QuestionGenerator({ imageDataUrl, sessionId }: QuestionG
       if (isRecording) {
         mediaRecorderRef.current?.stop()
       }
-    } catch {}
+    } catch { }
     setLiveTranscript("")
     setAnswers((prev) => {
       const next = [...prev]
@@ -315,10 +423,10 @@ export default function QuestionGenerator({ imageDataUrl, sessionId }: QuestionG
         if (audioRef.current) {
           try {
             audioRef.current.pause()
-          } catch {}
+          } catch { }
           try {
             if (audioRef.current.src) URL.revokeObjectURL(audioRef.current.src)
-          } catch {}
+          } catch { }
           audioRef.current = null
         }
 
@@ -387,22 +495,22 @@ export default function QuestionGenerator({ imageDataUrl, sessionId }: QuestionG
     return () => {
       try {
         if (abortRef.current) abortRef.current.abort()
-      } catch {}
+      } catch { }
       try {
         if (audioRef.current) {
           audioRef.current.pause()
           if (audioRef.current.src) URL.revokeObjectURL(audioRef.current.src)
         }
-      } catch {}
+      } catch { }
       try {
         mediaRecorderRef.current?.stop()
-      } catch {}
+      } catch { }
       try {
         mediaStreamRef.current?.getTracks().forEach((t) => t.stop())
-      } catch {}
+      } catch { }
       try {
         if (groqRequestControllerRef.current) groqRequestControllerRef.current.abort()
-      } catch {}
+      } catch { }
       if (recordingStopTimeoutRef.current) {
         clearTimeout(recordingStopTimeoutRef.current)
         recordingStopTimeoutRef.current = null
@@ -415,124 +523,6 @@ export default function QuestionGenerator({ imageDataUrl, sessionId }: QuestionG
     currentIndexRef.current = currentIndex
   }, [currentIndex])
 
-  // Extract a best-effort store name from the receipt image using the vision model
-  useEffect(() => {
-    const run = async () => {
-      if (!imageDataUrl || !apiKey) return
-      try {
-        const resp = await fetch('https://api.openai.com/v1/chat/completions', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
-          body: JSON.stringify({
-            model: FAST_VISION_MODEL,
-            max_tokens: 30,
-            temperature: 0,
-            messages: [
-              {
-                role: 'user',
-                content: [
-                  { type: 'text', text: 'Extract ONLY the store name from this receipt image. Respond with just the store name and nothing else.' },
-                  { type: 'image_url', image_url: { url: imageDataUrl } },
-                ],
-              },
-            ],
-          }),
-        })
-        if (!resp.ok) return
-        const data: { choices?: Array<{ message?: { content?: string } }> } = await resp.json()
-        const name = (data.choices?.[0]?.message?.content || '').trim()
-        if (name) setStoreName(name)
-      } catch {}
-    }
-    void run()
-  }, [apiKey, imageDataUrl])
-
-  // Compose a short advertising script based on store + answers
-  const buildAdScript = useCallback(() => {
-    const nonEmpty = answers.map((a) => a.trim()).filter(Boolean)
-    const shortAnswers = nonEmpty.slice(0, 3)
-    const bullets = shortAnswers.map((a, i) => `${i + 1}. ${a}`).join(' ')
-    const store = storeName || 'your favorite store'
-    return (
-      `Hey ${store} shopper! Based on your recent visit, here are highlights: ${bullets}. ` +
-      `Discover more great picks at ${store}. Tap to learn more!`
-    )
-  }, [answers, storeName])
-
-  // Hedra video generation using the Cloudflare Worker proxy
-  const generateHedraAd = useCallback(async () => {
-    const proxyBase = (import.meta.env.VITE_HEDRA_PROXY_BASE_URL as string | undefined)?.replace(/\/$/, '')
-    
-    if (!proxyBase) {
-      setAdError('Missing Hedra proxy configuration. Define VITE_HEDRA_PROXY_BASE_URL in your environment.')
-      setAdStatus('error')
-      return
-    }
-
-    setAdError(null)
-    setAdStatus('generating')
-    setAdVideoUrl(null)
-
-    const script = buildAdScript()
-    
-    // eslint-disable-next-line no-console
-    console.log('Generating video with script:', script)
-    // eslint-disable-next-line no-console
-    console.log('Using proxy URL:', proxyBase)
-
-    try {
-      // Call the Cloudflare Worker proxy endpoint
-      const response = await fetch(proxyBase, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          textPrompt: script,
-          voiceId: elevenVoiceId || 'default',
-          aspectRatio: '9:16',
-          resolution: '540p',
-        }),
-      })
-
-      // eslint-disable-next-line no-console
-      console.log('Hedra proxy response status:', response.status)
-
-      if (!response.ok) {
-        const errorText = await response.text()
-        // eslint-disable-next-line no-console
-        console.error('Hedra proxy error:', errorText)
-        throw new Error(`Hedra proxy failed: ${response.status} ${errorText}`)
-      }
-
-      const result: { success?: boolean; videoUrl?: string; error?: string; details?: string } = await response.json()
-      // eslint-disable-next-line no-console
-      console.log('Hedra proxy result:', result)
-      
-      if (!result.success || !result.videoUrl) {
-        throw new Error(result.error || result.details || 'Failed to generate video')
-      }
-
-      setAdVideoUrl(result.videoUrl)
-      setAdStatus('ready')
-      // eslint-disable-next-line no-console
-      console.log('Video generation completed successfully:', result.videoUrl)
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unknown Hedra error'
-      // eslint-disable-next-line no-console
-      console.error('Video generation error:', err)
-      setAdStatus('error')
-      setAdError(msg)
-    }
-  }, [buildAdScript, elevenVoiceId])
-
-  // Trigger ad generation once user reaches the summary
-  useEffect(() => {
-    if (showSummary && adStatus === 'idle' && answers.length > 0) {
-      void generateHedraAd()
-    }
-  }, [showSummary, adStatus, answers.length, generateHedraAd])
-
   if (!imageDataUrl) return null
 
   return (
@@ -540,9 +530,16 @@ export default function QuestionGenerator({ imageDataUrl, sessionId }: QuestionG
       {error && <div className="error" style={{ marginTop: 8 }}>{error}</div>}
       {loading && <div className="loading">Generating questions…</div>}
 
+      {/* Debug info */}
+
       {!loading && questions.length > 0 && !showSummary && (
         <div className="card">
-          <div className="q-index">Question {currentIndex + 1} of {questions.length}</div>
+          <div className="q-index">
+            Question {currentIndex + 1} of {questions.length}
+            {existingQuestionId && currentIndex === questions.length - 1 && (
+              <span className="existing-question-badge">From Community</span>
+            )}
+          </div>
           <div className="q-text">{questions[currentIndex]}</div>
           <textarea
             className="answer"
@@ -577,54 +574,6 @@ export default function QuestionGenerator({ imageDataUrl, sessionId }: QuestionG
               </li>
             ))}
           </ul>
-          {storeName && (
-            <div className="summary-store">Store: {storeName}</div>
-          )}
-
-          <div className="ad-section">
-            <div className="ad-title">Your personalized ad</div>
-            {adStatus === 'generating' && (
-              <div className="ad-loading">
-                <div>🎬 Generating your personalized video ad...</div>
-                <div style={{ fontSize: '14px', marginTop: '8px', color: '#cbd5e1' }}>
-                  This process involves creating an avatar, generating speech, and producing the video. 
-                  It typically takes 30-60 seconds.
-                </div>
-              </div>
-            )}
-            {adStatus === 'error' && (
-              <div className="ad-error">
-                <div>❌ Video generation failed</div>
-                <div style={{ fontSize: '14px', marginTop: '4px' }}>
-                  {adError || 'Failed to generate ad.'}
-                </div>
-                <button 
-                  className="retry-btn"
-                  onClick={() => {
-                    setAdStatus('idle')
-                    void generateHedraAd()
-                  }}
-                  style={{ marginTop: '8px' }}
-                >
-                  Try Again
-                </button>
-              </div>
-            )}
-            {adStatus === 'ready' && adVideoUrl && (
-              <div className="ad-player">
-                <div style={{ marginBottom: '8px', color: '#22c55e', fontSize: '14px' }}>
-                  ✅ Video generated successfully!
-                </div>
-                <video
-                  key={adVideoUrl}
-                  className="ad-video"
-                  src={adVideoUrl}
-                  controls
-                  playsInline
-                />
-              </div>
-            )}
-          </div>
         </div>
       )}
 
@@ -638,7 +587,21 @@ export default function QuestionGenerator({ imageDataUrl, sessionId }: QuestionG
           border-radius: 12px;
           padding: 16px;
         }
-        .q-index { font-size: 12px; color: #cbd5e1; }
+        .q-index { 
+          font-size: 12px; 
+          color: #cbd5e1; 
+          display: flex; 
+          justify-content: space-between; 
+          align-items: center; 
+        }
+        .existing-question-badge {
+          background: #10b981;
+          color: white;
+          padding: 2px 8px;
+          border-radius: 12px;
+          font-size: 10px;
+          font-weight: 600;
+        }
         .q-text { font-size: 16px; line-height: 1.4; }
         .answer {
           width: 100%;
