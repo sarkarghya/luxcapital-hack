@@ -6,9 +6,8 @@ This guide will help you deploy and configure the video generation feature for t
 
 1. **Cloudflare Account** - For deploying the worker
 2. **Hedra API Key** - From hedra.com for video generation
-3. **ElevenLabs API Key** - From elevenlabs.io for text-to-speech
-4. **OpenAI API Key** - For question generation
-5. **Groq API Key** - For speech-to-text transcription
+3. **Modal Account** - For TTS and ASR services (modal.com)
+4. **DeepSeek API Key** - For question generation
 
 ## Step 1: Deploy the Cloudflare Worker
 
@@ -27,8 +26,8 @@ npm install
 wrangler secret put HEDRA_API_KEY
 # Enter your Hedra API key when prompted
 
-wrangler secret put ELEVENLABS_API_KEY
-# Enter your ElevenLabs API key when prompted
+wrangler secret put MODAL_TTS_URL
+# Enter your Modal TTS endpoint URL when prompted
 ```
 
 4. Deploy the worker:
@@ -47,10 +46,9 @@ cp env.example .env
 
 2. Fill in your environment variables:
 ```env
-VITE_OPENAI_API_KEY=sk-your-openai-api-key
-VITE_GROQ_API_KEY=gsk_your-groq-api-key
-VITE_ELEVENLABS_API_KEY=your-elevenlabs-api-key
-VITE_ELEVENLABS_VOICE_ID=21m00Tcm4TlvDq8ikWAM
+VITE_DEEPSEEK_API_KEY=sk-your-deepseek-api-key
+VITE_MODAL_TTS_URL=https://your-username--example-chatterbox-tts-chatterbox-generate-dev.modal.run
+VITE_MODAL_ASR_URL=https://your-username--example-streaming-whisper-api-dev.modal.run
 VITE_HEDRA_PROXY_BASE_URL=https://your-worker-url.workers.dev
 ```
 
@@ -78,7 +76,7 @@ npm run dev
 
 - **"Missing Hedra proxy configuration"**: Set `VITE_HEDRA_PROXY_BASE_URL` in your `.env` file
 - **"Failed to generate video"**: Check that your Hedra API key is valid and has sufficient credits
-- **"TTS failed"**: Verify your ElevenLabs API key and voice ID
+- **"TTS failed"**: Verify your Modal TTS endpoint URL is correct and accessible
 
 ### Development vs Production
 
@@ -92,7 +90,7 @@ For production deployment:
 1. User completes all questions
 2. App generates a personalized script based on answers and store name
 3. Worker creates avatar image (placeholder)
-4. Worker generates audio using ElevenLabs TTS
+4. Worker generates audio using Modal TTS
 5. Worker uploads assets to Hedra
 6. Worker creates video generation job
 7. Worker polls for completion (up to 5 minutes)
@@ -101,6 +99,5 @@ For production deployment:
 ## API Costs
 
 - **Hedra**: ~$0.05-0.10 per video (check current pricing)
-- **ElevenLabs**: ~$0.001-0.003 per character of speech
-- **OpenAI**: ~$0.001 per request for question/store extraction
-- **Groq**: ~$0.0001 per minute of audio transcription
+- **Modal**: Pay-per-use GPU compute for TTS and ASR (check current pricing)
+- **DeepSeek**: ~$0.001 per request for question generation

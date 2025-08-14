@@ -37,16 +37,12 @@ export default function QuestionGenerator({ imageDataUrl, sessionId }: QuestionG
   }, [existingQuestions])
 
   const deepseekApiKey = useMemo(() => import.meta.env.VITE_DEEPSEEK_API_KEY as string | undefined, [])
-  const elevenApiKey = useMemo(
-    () => import.meta.env.VITE_ELEVENLABS_API_KEY as string | undefined,
+  const modalTtsUrl = useMemo(
+    () => import.meta.env.VITE_MODAL_TTS_URL as string | undefined,
     [],
   )
-  const elevenVoiceId = useMemo(
-    () => (import.meta.env.VITE_ELEVENLABS_VOICE_ID as string | undefined) || '21m00Tcm4TlvDq8ikWAM',
-    [],
-  )
-  const groqApiKey = useMemo(
-    () => import.meta.env.VITE_GROQ_API_KEY as string | undefined,
+  const modalAsrUrl = useMemo(
+    () => import.meta.env.VITE_MODAL_ASR_URL as string | undefined,
     [],
   )
 
@@ -62,9 +58,9 @@ export default function QuestionGenerator({ imageDataUrl, sessionId }: QuestionG
   const [liveTranscript, setLiveTranscript] = useState("")
   // Single-shot recording state/refs
   const recordedChunksRef = useRef<BlobPart[]>([])
-  const groqRequestControllerRef = useRef<AbortController | null>(null)
+  const asrRequestControllerRef = useRef<AbortController | null>(null)
   const recordingStopTimeoutRef = useRef<number | null>(null)
-  const [hasSentGroqRequest, setHasSentGroqRequest] = useState(false)
+  const [hasSentAsrRequest, setHasSentAsrRequest] = useState(false)
 
   const extractQuestions = useCallback((text: string): string[] => {
     const matches = text.match(/[^?]+\?/g) || []
@@ -278,7 +274,7 @@ export default function QuestionGenerator({ imageDataUrl, sessionId }: QuestionG
       // Reset any prior state for the current card
       setLiveTranscript("")
       setIsRecording(false)
-      setHasSentGroqRequest(false)
+      setHasSentAsrRequest(false)
       recordedChunksRef.current = []
       if (recordingStopTimeoutRef.current) {
         window.clearTimeout(recordingStopTimeoutRef.current)
@@ -334,32 +330,30 @@ export default function QuestionGenerator({ imageDataUrl, sessionId }: QuestionG
         recordedChunksRef.current = []
         if (!finalBlob || finalBlob.size === 0) return
 
-        if (!groqApiKey) {
+        if (!modalAsrUrl) {
           // eslint-disable-next-line no-console
-          console.warn('Missing Groq API key (VITE_GROQ_API_KEY). Skipping transcription.')
+          console.warn('Missing Modal ASR URL (VITE_MODAL_ASR_URL). Skipping transcription.')
           return
         }
 
-        const form = new FormData()
-        const ct = finalBlob.type || 'application/octet-stream'
-        const filename = ct.includes('webm') ? 'audio.webm' : ct.includes('wav') ? 'audio.wav' : ct.includes('mpeg') || ct.includes('mp3') ? 'audio.mp3' : 'audio.bin'
-        form.append('file', finalBlob, filename)
-        form.append('model', 'whisper-large-v3-turbo')
+        // Convert blob to base64 for Modal ASR
+        const arrayBuffer = await finalBlob.arrayBuffer()
+        const base64Audio = btoa(String.fromCharCode(...new Uint8Array(arrayBuffer)))
 
         const controller = new AbortController()
-        groqRequestControllerRef.current = controller
-        setHasSentGroqRequest(true)
+        asrRequestControllerRef.current = controller
+        setHasSentAsrRequest(true)
 
         try {
-          const resp = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+          const resp = await fetch(`${modalAsrUrl}/transcribe-audio`, {
             method: 'POST',
             signal: controller.signal,
-            headers: { Authorization: `Bearer ${groqApiKey}` },
-            body: form,
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ audio: base64Audio }),
           })
           if (!resp.ok) {
             // eslint-disable-next-line no-console
-            console.warn('Groq transcribe failed', resp.status, await resp.text())
+            console.warn('Modal ASR failed', resp.status, await resp.text())
             return
           }
           const data: { text?: string } = await resp.json()
@@ -377,7 +371,7 @@ export default function QuestionGenerator({ imageDataUrl, sessionId }: QuestionG
           // eslint-disable-next-line no-console
           console.warn('Transcription request error', err)
         } finally {
-          groqRequestControllerRef.current = null
+          asrRequestControllerRef.current = null
         }
       }
 
@@ -388,13 +382,13 @@ export default function QuestionGenerator({ imageDataUrl, sessionId }: QuestionG
       console.warn('Mic/recording error', err)
       setError('Microphone access is required to record your answer.')
     }
-  }, [groqApiKey])
+  }, [modalAsrUrl])
 
   const handleRetryRecording = useCallback(() => {
     try {
-      if (groqRequestControllerRef.current) {
-        groqRequestControllerRef.current.abort()
-        groqRequestControllerRef.current = null
+      if (asrRequestControllerRef.current) {
+        asrRequestControllerRef.current.abort()
+        asrRequestControllerRef.current = null
       }
       if (isRecording) {
         mediaRecorderRef.current?.stop()
@@ -406,13 +400,13 @@ export default function QuestionGenerator({ imageDataUrl, sessionId }: QuestionG
       next[currentIndex] = ''
       return next
     })
-    setHasSentGroqRequest(false)
+    setHasSentAsrRequest(false)
     void startRecording()
   }, [currentIndex, isRecording, startRecording])
 
-  const speakWithElevenLabs = useCallback(
+  const speakWithModalTts = useCallback(
     async (text: string) => {
-      if (!elevenApiKey) return
+      if (!modalTtsUrl) return
 
       try {
         // Stop any previous playback and request
@@ -430,31 +424,22 @@ export default function QuestionGenerator({ imageDataUrl, sessionId }: QuestionG
           audioRef.current = null
         }
 
-        const resp = await fetch(
-          `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(elevenVoiceId)}`,
-          {
-            method: 'POST',
-            signal: controller.signal,
-            headers: {
-              'xi-api-key': elevenApiKey,
-              'Content-Type': 'application/json',
-              Accept: 'audio/mpeg',
-            },
-            body: JSON.stringify({
-              text,
-              model_id: 'eleven_monolingual_v1',
-              voice_settings: { stability: 0.5, similarity_boost: 0.7 },
-            }),
+        const resp = await fetch(modalTtsUrl, {
+          method: 'POST',
+          signal: controller.signal,
+          headers: {
+            'Content-Type': 'application/json',
           },
-        )
+          body: JSON.stringify({ prompt: text }),
+        })
 
         if (!resp.ok) {
           // eslint-disable-next-line no-console
-          console.warn('ElevenLabs TTS failed', resp.status, await resp.text())
+          console.warn('Modal TTS failed', resp.status, await resp.text())
           return
         }
         const arrayBuffer = await resp.arrayBuffer()
-        const blob = new Blob([arrayBuffer], { type: 'audio/mpeg' })
+        const blob = new Blob([arrayBuffer], { type: 'audio/wav' })
         const audio = new Audio()
         audio.src = URL.createObjectURL(blob)
         audioRef.current = audio
@@ -472,10 +457,10 @@ export default function QuestionGenerator({ imageDataUrl, sessionId }: QuestionG
         }
       } catch (e) {
         // eslint-disable-next-line no-console
-        console.warn('ElevenLabs TTS error', e)
+        console.warn('Modal TTS error', e)
       }
     },
-    [elevenApiKey, elevenVoiceId],
+    [modalTtsUrl, startRecording],
   )
 
   // Speak when the first card appears and on each subsequent card change
@@ -487,8 +472,8 @@ export default function QuestionGenerator({ imageDataUrl, sessionId }: QuestionG
     if (!text) return
     if (lastSpokenIndexRef.current === idx) return
     lastSpokenIndexRef.current = idx
-    void speakWithElevenLabs(text)
-  }, [loading, questions, currentIndex, speakWithElevenLabs])
+    void speakWithModalTts(text)
+  }, [loading, questions, currentIndex, speakWithModalTts])
 
   // Cleanup on unmount
   useEffect(() => {
@@ -509,7 +494,7 @@ export default function QuestionGenerator({ imageDataUrl, sessionId }: QuestionG
         mediaStreamRef.current?.getTracks().forEach((t) => t.stop())
       } catch { }
       try {
-        if (groqRequestControllerRef.current) groqRequestControllerRef.current.abort()
+        if (asrRequestControllerRef.current) asrRequestControllerRef.current.abort()
       } catch { }
       if (recordingStopTimeoutRef.current) {
         clearTimeout(recordingStopTimeoutRef.current)
@@ -550,7 +535,7 @@ export default function QuestionGenerator({ imageDataUrl, sessionId }: QuestionG
           />
           <div className="actions">
             {isRecording && <div className="mic-indicator" title="Recording">● Recording…</div>}
-            {hasSentGroqRequest && (
+            {hasSentAsrRequest && (
               <>
                 <button className="secondary" onClick={handleRetryRecording}>Retry</button>
                 <button className="primary" onClick={handleNext}>

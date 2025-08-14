@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import pathlib
 import re
 import tempfile
@@ -195,6 +196,38 @@ def api():
         return StreamingResponse(
             stream_whisper(audio_data), media_type="text/event-stream"
         )
+
+    @web_app.post("/transcribe-audio")
+    async def transcribe_audio(request: dict):
+        """
+        Transcribe audio data sent as base64 encoded string.
+        
+        Usage:
+        ```sh
+        curl -X POST \
+            https://your-endpoint.modal.run/transcribe-audio \
+            -H "Content-Type: application/json" \
+            -d '{"audio": "base64-encoded-audio-data"}'
+        ```
+        """
+        try:
+            audio_base64 = request.get("audio")
+            if not audio_base64:
+                raise HTTPException(status_code=400, detail="Missing 'audio' field in request")
+            
+            # Decode base64 audio data
+            audio_data = base64.b64decode(audio_base64)
+            print(f"transcribing {len(audio_data)} bytes of audio data...")
+            
+            # Collect all transcription results into a single string
+            full_transcript = ""
+            async for result in stream_whisper(audio_data):
+                full_transcript += result
+            
+            return {"text": full_transcript.strip()}
+            
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Transcription failed: {str(e)}")
 
     return web_app
 

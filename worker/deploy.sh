@@ -9,7 +9,7 @@ fi
 echo "Setting up secrets..."
 echo "Please run the following commands to set your API keys:"
 echo "wrangler secret put HEDRA_API_KEY"
-echo "wrangler secret put ELEVENLABS_API_KEY"
+echo "wrangler secret put MODAL_TTS_URL"
 
 echo ""
 echo "Deploying worker..."
